@@ -2,6 +2,6 @@
 
 __version__ = "0.1.0"
 
-UPDATE_REPO = "Errrniie/pdm-viewer-releases"
+UPDATE_REPO = "Errrniie/GP-PDM-Viewer"
 """GitHub repository ("owner/name") whose releases the packaged app updates from; "" = no updates.
 It must be public. See docs/UPDATES.md."""

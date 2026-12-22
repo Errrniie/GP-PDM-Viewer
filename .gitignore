@@ -11,6 +11,7 @@ tools/.seed_work/
 
 # Private: stays on this PC, never on GitHub (notes can name the server and network)
 *.md
+!/README.md
 *.markdown
 notes/
 private/
