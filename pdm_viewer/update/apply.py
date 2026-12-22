@@ -53,9 +53,12 @@ def process_is_alive(pid: int) -> bool:
 
 
 def viewer_processes(app: Path) -> list[int]:
-    """Processes that run from the app folder, without the session agent."""
-    agent = set(processes_under(app / AGENT_DIR))
-    return [pid for pid in processes_under(app) if pid not in agent]
+    """Processes that run from the app folder, without the session agent and this process.
+
+    This process counts as inside when the app was extracted to %LOCALAPPDATA%, where downloads go too.
+    """
+    skip = {os.getpid(), *processes_under(app / AGENT_DIR)}
+    return [pid for pid in processes_under(app) if pid not in skip]
 
 
 def processes_under(folder: Path) -> list[int]:

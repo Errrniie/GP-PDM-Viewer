@@ -189,6 +189,11 @@ def test_agent_is_not_counted_as_an_open_viewer(app, agent, monkeypatch):
     assert client.other_windows_running(app)
 
 
+def test_updater_inside_the_app_folder_does_not_wait_for_itself(app, monkeypatch):
+    monkeypatch.setattr(apply, "processes_under", lambda folder: [] if folder.name == "agent" else [os.getpid()])
+    assert apply.viewer_processes(app) == []
+
+
 def test_marker_counts_only_while_its_updater_lives(app):
     assert not update_in_progress(app)
     marker = app / MARKER
