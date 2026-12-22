@@ -33,6 +33,7 @@ from pdm_viewer.update.package import make_release  # noqa: E402
 from pdm_viewer.update.privacy import check_app  # noqa: E402
 
 INIT = ROOT / "pdm_viewer" / "__init__.py"
+VERSION_INFO = ROOT / "packaging" / "version_info.txt"
 APP = ROOT / "dist" / "PDMViewer"
 ADDIN_REPO = Path(
     os.environ.get("GOOSEPDM_ADDIN_REPO") or Path.home() / "source" / "repos" / "Errrniie" / "GP-Solidworks-SDM"
@@ -130,6 +131,10 @@ def set_version(version: str) -> None:
     if count != 1:
         fail(f"no __version__ line in {INIT}")
     INIT.write_bytes(text.encode("utf-8"))
+    info = VERSION_INFO.read_bytes().decode("utf-8")  # what Windows shows in the exe's properties
+    info = re.sub(r"(filevers|prodvers)=\([^)]*\)", rf"\1=({', '.join(version.split('.'))}, 0)", info)
+    info = re.sub(r"('(?:File|Product)Version', )'[^']*'", rf"\1'{version}'", info)
+    VERSION_INFO.write_bytes(info.encode("utf-8"))
 
 
 def build() -> None:
