@@ -1,0 +1,25 @@
+.venv/
+__pycache__/
+*.pyc
+build/
+dist/
+.pytest_cache/
+*.egg-info/
+.cache/
+# *.spec files are intentionally tracked (PyInstaller build specs)
+tools/.seed_work/
+
+# Private: stays on this PC, never on GitHub (notes can name the server and network)
+*.md
+*.markdown
+notes/
+private/
+.env*
+*.env
+*.pem
+*.key
+*.pfx
+*.log
+settings.json
+agent-settings.json
+hosts.yml

@@ -1,0 +1,6 @@
+# Runtime dependencies (pip only; no conda). Python 3.13.
+# Pinned 2026-11-13. cadquery-ocp provides the OpenCascade bindings (import name: OCP).
+PySide6==6.12.0
+cadquery-ocp==7.9.3.1.1
+# SolidWorks COM automation (Edit reuses a running SolidWorks; plan v2 item 4). Windows only.
+pywin32==312; sys_platform == "win32"
