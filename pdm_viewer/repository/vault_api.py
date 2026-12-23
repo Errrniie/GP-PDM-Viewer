@@ -36,6 +36,7 @@ PART_KEY_RE = rf"^({_PROJECT_RE})-([A-Z0-9]+)-([0-9]{{4,}})$"
 PART_FILE_RE = rf"^(({_PROJECT_RE})-([A-Z0-9]+)-[0-9]{{4,}})_([A-Za-z0-9-]+)(?:@v([0-9]+))?$"
 _PART_KEY = re.compile(PART_KEY_RE)
 _PART_FILE = re.compile(PART_FILE_RE)
+_PART_NAME = re.compile(rf"^({_PROJECT_RE})-([A-Z0-9]+)-([0-9]{{4,}})(?:[_ ]+(.+?))?(?:@v([0-9]+))?$")
 _SLUG_RUNS = re.compile(r"[^A-Za-z0-9]+")
 _SHA_RE = re.compile(r"^[0-9a-f]{8,64}$")
 
@@ -80,6 +81,34 @@ def name_slug_from_file_name(name: str) -> str:
     """``Demo-block`` from ``GB4-MEC-0001_Demo-block@v2``, or "" when it is not a part file name."""
     match = _PART_FILE.fullmatch((name or "").strip())
     return match.group(4) if match is not None else ""
+
+
+@dataclass(frozen=True)
+class PartName:
+    """The pieces of a part name: ``GB4-MEC-0001_Demo-block`` -> GB4, MEC, 0001, Demo block."""
+
+    project: str
+    category: str
+    serial: str
+    title: str = ""
+    version: int | None = None
+
+    @property
+    def key(self) -> str:
+        return f"{self.project}-{self.category}-{self.serial}"
+
+
+def split_part_name(name: str) -> PartName | None:
+    """The pieces of a part name for display, or None when it has another form (a bought screw).
+
+    More lenient than :func:`part_number_from_name`: any category, and a bare key is fine too.
+    """
+    match = _PART_NAME.fullmatch((name or "").strip())
+    if match is None:
+        return None
+    project, category, serial, title, version = match.groups()
+    return PartName(project, category, serial, (title or "").replace("-", " ").replace("_", " ").strip(),
+                    int(version) if version else None)
 
 
 def vault_label(key: str, name: str = "", version: int | None = None) -> str:

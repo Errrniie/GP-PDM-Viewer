@@ -30,7 +30,7 @@ from pdm_viewer import config
 from pdm_viewer.cache import DEFAULT_MAX_BYTES, TESSELLATION_SUBDIR, TessellationCache
 from pdm_viewer.cad_editor import CadEditor, ComJobGuard, EditorNotConfigured, SolidWorksEditor
 from pdm_viewer.config import Settings
-from pdm_viewer.link.addin import AddinLink, open_in_solidworks
+from pdm_viewer.link.addin import AddinLink, OpenManyResult, open_in_solidworks, open_many_in_solidworks
 from pdm_viewer.link.agent import AgentError, AgentLink, AgentState
 from pdm_viewer.model.entry import FileEntry
 from pdm_viewer.printing import BambuStudioPrinter, PrintService
@@ -650,6 +650,33 @@ class AppContext(QObject):
             self._post_edit_done(entry, result, None)
         return future
 
+    def open_many_in_editor(
+        self,
+        entries: Sequence[FileEntry],
+        *,
+        on_file: Callable[[int, FileEntry], None] | None = None,
+        cancelled: Callable[[], bool] | None = None,
+    ) -> list[tuple[FileEntry, Any, BaseException | None]]:
+        """Open several local files one after the other (BLOCKS: worker thread only).
+
+        ``(entry, result, error)`` per file; :class:`EditorNotConfigured` is raised.
+        """
+        editor = self.editor()
+        open_many = getattr(editor, "open_many", None)
+        if open_many is not None:
+            return open_many(entries, on_file=on_file, cancelled=cancelled)
+        outcome: list[tuple[FileEntry, Any, BaseException | None]] = []
+        for index, entry in enumerate(entries):
+            if on_file is not None:
+                on_file(index, entry)
+            try:
+                outcome.append((entry, editor.open(entry), None))
+            except EditorNotConfigured:
+                raise
+            except Exception as exc:  # noqa: BLE001 - reported per file
+                outcome.append((entry, None, exc))
+        return outcome
+
     def _post_edit_done(self, entry: FileEntry, result: object, error: object) -> None:
         # GUI thread: delivered directly. Worker thread: queued to the GUI thread by Qt.
         try:
@@ -680,6 +707,27 @@ class AppContext(QObject):
         return open_in_solidworks(
             part_number,
             version,
+            solidworks_exe=self.settings.solidworks_exe,
+            process_probe=self._process_probe,
+            launcher=self._launcher,
+            on_progress=on_progress,
+            cancelled=cancelled,
+            link=self.addin_link,
+            **self._link_options,
+        )
+
+    def open_many_via_addin(
+        self,
+        parts: Sequence[tuple[str, int | None]],
+        *,
+        on_part: Callable[[int, str], None] | None = None,
+        on_progress: Callable[[int], None] | None = None,
+        cancelled: Callable[[], bool] | None = None,
+    ) -> OpenManyResult:
+        """:meth:`open_in_solidworks_via_addin` for several parts, one after the other (worker thread only)."""
+        return open_many_in_solidworks(
+            parts,
+            on_part=on_part,
             solidworks_exe=self.settings.solidworks_exe,
             process_probe=self._process_probe,
             launcher=self._launcher,

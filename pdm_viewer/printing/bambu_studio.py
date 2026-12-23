@@ -7,7 +7,7 @@ window and exits (PrusaSlicer heritage). This module:
 - detects a running ``bambu-studio.exe`` (process list),
 - reads -- never writes -- ``single_instance`` from
   ``%APPDATA%\BambuStudio\BambuStudio.conf``,
-- always launches ``[exe, file]`` as before, then
+- always launches ``[exe, file]`` (several parts: one launch, ``[exe, file, file, ...]``), then
   - running + single instance on: brings the Bambu window to the front;
   - running + single instance off: asks the UI (via :class:`SendResult`) to show
     a one-time hint unless the user dismissed it;
@@ -128,8 +128,13 @@ class BambuStudioPrinter:
         Raises ``FileNotFoundError`` (checked first), :class:`PrinterNotConfigured`,
         or the launcher's error.
         """
-        if entry.path is None or not Path(entry.path).is_file():
-            raise FileNotFoundError(f"File not found: {entry.path}")
+        return self.send_many([entry])
+
+    def send_many(self, entries: Sequence[FileEntry]) -> SendResult:
+        """Like :meth:`send` for several files: one launch with all of them, so they land on one plate."""
+        for entry in entries:
+            if entry.path is None or not Path(entry.path).is_file():
+                raise FileNotFoundError(f"File not found: {entry.path}")
         if not self.is_configured():
             raise PrinterNotConfigured(
                 "Bambu Studio executable not found"
@@ -138,7 +143,7 @@ class BambuStudioPrinter:
             )
         pids = self._running_pids() if self.detect_running else []
         single_instance = read_single_instance(self._config_path) if pids else False
-        self._launcher([str(self.exe_path), str(entry.path)])
+        self._launcher([str(self.exe_path), *(str(entry.path) for entry in entries)])
         if not pids:
             return SendResult()
         if not single_instance:

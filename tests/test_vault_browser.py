@@ -19,6 +19,7 @@ from pdm_viewer.repository.vault_api import (
     VersionInfo,
 )
 from pdm_viewer.ui.app_context import AppContext
+from pdm_viewer.ui.part_details import PartDetailsDialog
 from pdm_viewer.ui.thumbnail_service import ThumbnailService
 from pdm_viewer.ui.vault_browser import TRUNCATED_TEXT, VaultBrowserPanel
 from pdm_viewer.viewer.thumbnail import ThumbnailCache
@@ -279,25 +280,37 @@ def test_truncated_warning(qtbot, ctx):
     assert not panel.truncated_label.isVisible()
 
 
-def test_versions_list_and_version_double_click(qtbot, ctx):
+def test_details_window_lists_versions_and_opens_one(qtbot, ctx):
     repo = FakeRepo(parts=2)
     panel = _panel(qtbot, ctx, repo)
     _open_folder(qtbot, panel)
     qtbot.waitUntil(lambda: panel.parts_model.rowCount() == 1, timeout=5000)
     qtbot.waitUntil(lambda: panel.parts_model.item(0, 1).text() == "0002", timeout=5000)
     panel.parts_view.setCurrentIndex(panel.parts_model.index(0, 0))
-    qtbot.waitUntil(lambda: panel.versions_model.rowCount() == 2, timeout=5000)
-    assert panel.versions_model.item(0, 0).text() == "0002 (latest)" and panel.versions_model.item(1, 0).text() == "0001"
-    assert panel.versions_model.item(0, 2).text() == "dev@local"
-    assert panel.versions_model.item(0, 3).text() == "second"
-    assert len(panel.versions_model.item(0, 1).text()) == len("2026-12-05 00:00")  # local time, minutes
+    assert not hasattr(panel, "versions_view") and panel.splitter.count() == 2  # no version list in the panel
+    wanted: list[FileEntry] = []
+    panel.details_requested.connect(wanted.append)
+    panel.details_action.trigger()
+    dialog = PartDetailsDialog(wanted[0], repo, ctx.run_in_background)
+    qtbot.addWidget(dialog)
+    qtbot.waitUntil(lambda: dialog.versions_model.rowCount() == 2, timeout=5000)
+    assert dialog.values["Name"].text() == "Part 1" and dialog.values["ID"].text() == "0001"
+    assert dialog.values["Latest version"].text() == "0002" and dialog.values["Locked by"].text() == "nobody"
+    assert dialog.versions_model.item(0, 0).text() == "0002 (latest)" and dialog.versions_model.item(1, 0).text() == "0001"
+    assert dialog.versions_model.item(0, 2).text() == "dev@local"
+    assert dialog.versions_model.item(0, 3).text() == "second"
+    assert len(dialog.versions_model.item(0, 1).text()) == len("2026-12-05 00:00")  # local time, minutes
     activated: list[FileEntry] = []
-    panel.file_activated.connect(activated.append)
-    panel.versions_view.doubleClicked.emit(panel.versions_model.index(1, 0))
+    dialog.open_requested.connect(activated.append)
+    dialog.versions_view.doubleClicked.emit(dialog.versions_model.index(1, 0))
     assert len(activated) == 1
     entry = activated[0]
     assert entry.id == "GB4-MEC-0001@1" and entry.vault.version == 1 and entry.vault.latest_version == 2
     assert entry.vault.step_sha256 == _sha(101)
+    edited: list[FileEntry] = []
+    dialog.edit_requested.connect(edited.append)
+    dialog.edit_button.click()  # no version row selected: the part itself
+    assert edited[0].id == "GB4-MEC-0001" and edited[0].vault.version is None
 
 
 def test_part_signals(qtbot, ctx):

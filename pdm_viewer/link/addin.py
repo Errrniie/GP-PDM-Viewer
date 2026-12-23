@@ -12,6 +12,7 @@ import logging
 import subprocess
 import time
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +25,8 @@ log = logging.getLogger(__name__)
 
 WAIT_FOR_ADDIN_SECONDS = 300
 POLL_INTERVAL_SECONDS = 1.0
+WAIT_WHILE_BUSY_SECONDS = 300
+"""Several parts: how long one part waits for the add-in to finish the part before it."""
 
 ADDIN_NOT_LOADED = (
     "SolidWorks is running but the Goose PDM add-in did not answer within {seconds} s. "
@@ -48,11 +51,28 @@ class AddinRejected(AddinError):
     """The add-in answered ``ok: false``; the message is its ``error`` text, unchanged."""
 
 
+class AddinBusy(AddinRejected):
+    """The add-in refused because it still works on an earlier request; the same request works later."""
+
+
+class AddinNoReply(AddinError):
+    """The add-in did not answer in time (SolidWorks is busy opening a document)."""
+
+
 class AddinWaitCancelled(AddinError):
     """The caller cancelled the wait (window closing); nothing to show."""
 
 
 Sender = Callable[..., dict[str, Any]]
+
+
+def is_busy_text(text: str) -> bool:
+    """True for the refusals that only mean "not now".
+
+    ``SolidWorks is busy with another Get Latest. Try again when it finishes.``,
+    ``Another vault action is running. Try again when it has finished.``
+    """
+    return "try again when it" in text.lower()
 
 
 def history_version(version: int | None, latest_version: int | None, file_id: str = "") -> int | None:
@@ -94,11 +114,12 @@ class AddinLink:
         except PipeMissing:
             raise
         except PipeTimeout:
-            raise AddinError("The Goose PDM add-in did not answer in time.") from None
+            raise AddinNoReply("The Goose PDM add-in did not answer in time.") from None
         except PipeError as exc:
             raise AddinError(f"Could not talk to the Goose PDM add-in: {exc}") from exc
         if not reply.get("ok"):
-            raise AddinRejected(str(reply.get("error") or "The add-in refused the request"))
+            text = str(reply.get("error") or "The add-in refused the request")
+            raise (AddinBusy if is_busy_text(text) else AddinRejected)(text)
         return reply
 
     def status(self) -> dict[str, Any]:
@@ -211,3 +232,60 @@ def open_in_solidworks(
         if on_progress is not None:
             on_progress(max(int(remaining + 0.999), 1))
         sleep(min(poll_interval, remaining))
+
+
+@dataclass
+class OpenManyResult:
+    """Outcome of :func:`open_many_in_solidworks`: the keys that were accepted, and ``(key, why)`` for the rest."""
+
+    opened: list[str] = field(default_factory=list)
+    failed: list[tuple[str, str]] = field(default_factory=list)
+
+
+def open_many_in_solidworks(
+    parts: Sequence[tuple[str, int | None]],
+    *,
+    on_part: Callable[[int, str], None] | None = None,
+    cancelled: Callable[[], bool] | None = None,
+    busy_seconds: float = WAIT_WHILE_BUSY_SECONDS,
+    poll_interval: float = POLL_INTERVAL_SECONDS,
+    sleep: Callable[[float], None] = time.sleep,
+    **options: Any,
+) -> OpenManyResult:
+    """:func:`open_in_solidworks` for several ``(part key, version or None)``, one after the other (worker thread).
+
+    The add-in works on one part at a time and refuses the next one meanwhile, so a "busy" refusal
+    (or no reply, while SolidWorks opens a document) is repeated for up to ``busy_seconds`` per part.
+    ``on_part(index, key)`` runs before each part. Any other refusal concerns that part only: it is
+    recorded and the next part follows. When SolidWorks or the add-in never appeared, the remaining
+    parts are not tried. :class:`EditorNotConfigured` and :class:`AddinWaitCancelled` are raised.
+    """
+    is_cancelled = cancelled or (lambda: False)
+    result = OpenManyResult()
+    for index, (key, version) in enumerate(parts):
+        if on_part is not None:
+            on_part(index, key)
+        deadline = time.monotonic() + busy_seconds
+        while True:
+            if is_cancelled():
+                raise AddinWaitCancelled("cancelled")
+            try:
+                open_in_solidworks(
+                    key, version, cancelled=cancelled, poll_interval=poll_interval, sleep=sleep, **options
+                )
+                result.opened.append(key)
+                break
+            except (AddinBusy, AddinNoReply) as exc:
+                if time.monotonic() >= deadline:
+                    result.failed.append((key, str(exc)))
+                    break
+                sleep(poll_interval)
+            except (AddinNotLoaded, AddinTimeout) as exc:
+                result.failed.extend((other, str(exc)) for other, _version in parts[index:])
+                return result
+            except AddinWaitCancelled:
+                raise
+            except AddinError as exc:
+                result.failed.append((key, str(exc)))
+                break
+    return result

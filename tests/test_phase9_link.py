@@ -810,30 +810,27 @@ def test_pick_mode_banner_buttons_and_open(qtbot, tmp_path, addin, seeded_server
     qtbot.waitUntil(lambda: len(panel.part_rows()) == 6, timeout=15000)  # project GB4 selected
     assert panel.select_entry(nums["base"])
     qtbot.waitUntil(panel.pick_open_button.isEnabled, timeout=5000)
-    qtbot.waitUntil(lambda: panel.versions_model.rowCount() == 2, timeout=15000)
 
-    # A selected version row is the one sent.
-    panel.versions_view.setCurrentIndex(panel.versions_model.index(1, 0))  # newest first: row 1 = v1
-    assert panel.selected_version() == 1
-    qtbot.mouseClick(panel.pick_open_button, qtbot_left())
+    # An older version: chosen in the details window, whose Edit button also ends pick mode.
+    dialog = win.show_part_details(panel.current_entry())
+    qtbot.waitUntil(lambda: dialog.versions_model.rowCount() == 2, timeout=15000)
+    dialog.versions_view.setCurrentIndex(dialog.versions_model.index(1, 0))  # newest first: row 1 = v1
+    dialog.edit_button.click()
     qtbot.waitUntil(lambda: addin.types() == ["open"], timeout=15000)
     assert addin.requests[0]["part_number"] == nums["base"] and addin.requests[0]["version"] == 1  # 0001 < latest 0002
     qtbot.waitUntil(lambda: not panel.is_pick_mode(), timeout=15000)  # accepted: pick mode ends
     assert win.status_label.text() == f"Opening {nums['base']} in SolidWorks…"
 
-    # The latest version row selected sends no version (the editable working file).
+    # The banner's button sends no version (the editable working file).
     win.enter_pick_mode("")
     assert panel.select_entry(nums["base"])
-    qtbot.waitUntil(lambda: panel.versions_model.rowCount() == 2, timeout=15000)
-    panel.versions_view.setCurrentIndex(panel.versions_model.index(0, 0))
-    assert panel.selected_version() == 2
     qtbot.waitUntil(panel.pick_open_button.isEnabled, timeout=5000)
     qtbot.mouseClick(panel.pick_open_button, qtbot_left())
     qtbot.waitUntil(lambda: addin.types() == ["open", "open"], timeout=15000)
     assert addin.requests[1]["part_number"] == nums["base"] and "version" not in addin.requests[1]
     qtbot.waitUntil(lambda: not panel.is_pick_mode(), timeout=15000)
 
-    # Pick again, Cancel leaves pick mode and sends nothing; no version row selected = latest.
+    # Pick again, Cancel leaves pick mode and sends nothing.
     win.enter_pick_mode("")
     assert panel.is_pick_mode()
     qtbot.mouseClick(panel.pick_cancel_button, qtbot_left())
@@ -841,7 +838,6 @@ def test_pick_mode_banner_buttons_and_open(qtbot, tmp_path, addin, seeded_server
     win.enter_pick_mode("")
     assert panel.select_entry(nums["pin"])
     qtbot.waitUntil(panel.pick_open_button.isEnabled, timeout=5000)
-    assert panel.selected_version() is None
     qtbot.mouseClick(panel.pick_open_button, qtbot_left())
     qtbot.waitUntil(lambda: addin.types() == ["open", "open", "open"], timeout=15000)
     assert addin.requests[2]["part_number"] == nums["pin"] and "version" not in addin.requests[2]

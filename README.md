@@ -8,10 +8,10 @@ Built with Python 3.13, PySide6 (Qt 6) and OpenCascade.
 ## Features
 
 - **3D view** with SolidWorks-style mouse navigation, standard views, and perspective or orthographic projection
-- **Assembly tree** with search, hide, show, isolate and zoom to part
+- **Assembly table** (project, category, ID, name) with search, hide, show, isolate and zoom to part
 - **Section view**, reference planes, view cube and view selector (Space)
 - **File browser** with thumbnails, for a folder of STEP files or a vault server with projects, parts and versions
-- **Edit** in a running SolidWorks and **Print** in Bambu Studio
+- **Edit** in a running SolidWorks and **Print** in Bambu Studio, for one part or several selected parts at once
 - **Fast reopening**: converted models are cached on your PC
 - **Automatic updates** that download only the files that changed
 

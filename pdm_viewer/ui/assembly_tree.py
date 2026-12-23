@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from pdm_viewer.repository.vault_api import format_version, split_part_name
 from pdm_viewer.ui import theme
 
 if TYPE_CHECKING:
@@ -34,8 +35,24 @@ if TYPE_CHECKING:
 
 NODE_ID_ROLE = Qt.ItemDataRole.UserRole + 1
 IS_LEAF_ROLE = Qt.ItemDataRole.UserRole + 2
-COL_NAME = 0
-COL_PRODUCT = 1
+SEARCH_ROLE = Qt.ItemDataRole.UserRole + 3
+"""Text the filter looks in: the full part name and the name as shown."""
+COLUMNS = ("Project", "Category", "ID", "Name")
+COL_PROJECT, COL_CATEGORY, COL_ID, COL_NAME = range(4)
+COL_TREE = COL_PROJECT  # the column with the branches, checkbox and icon; its item carries the roles
+MIN_WIDTH = 320  # the four columns stay readable
+INDENTATION = 14
+
+
+def row_texts(name: str) -> tuple[str, str, str, str]:
+    """``GB4-MEC-0001_Demo-block`` -> ("GB4", "MEC", "0001", "Demo block"); any other name goes in Name as is."""
+    parts = split_part_name(name)
+    if parts is None:
+        return "", "", "", name
+    title = parts.title
+    if parts.version is not None:
+        title = f"{title}  \u00b7 {format_version(parts.version)}".strip()
+    return parts.project, parts.category, parts.serial, title
 
 
 def leaf_ids_under(model: LoadedModel | None, node_id: str) -> list[str]:
@@ -61,13 +78,14 @@ def leaf_ids_for(model: LoadedModel | None, node_ids: Iterable[str]) -> list[str
 
 
 class _FilterProxy(QSortFilterProxyModel):
-    """Case-insensitive substring filter on name or product; ancestors of matches stay visible."""
+    """Case-insensitive substring filter on the part name; ancestors of matches stay visible."""
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.setRecursiveFilteringEnabled(True)
         self.setFilterCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
-        self.setFilterKeyColumn(-1)  # any column
+        self.setFilterKeyColumn(COL_TREE)
+        self.setFilterRole(SEARCH_ROLE)
 
 
 class AssemblyTreePanel(QWidget):
@@ -79,6 +97,7 @@ class AssemblyTreePanel(QWidget):
     visibility_requested = Signal(list, bool)  # leaf node_ids, visible
     isolate_requested = Signal(list)  # leaf node_ids
     zoom_requested = Signal(list)  # leaf node_ids
+    details_requested = Signal(str)  # node_id (part or assembly)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -105,8 +124,8 @@ class AssemblyTreePanel(QWidget):
         self.collapse_button.setIcon(theme.icon("collapse"))
         self.collapse_button.setToolTip("Collapse all")
 
-        self.item_model = QStandardItemModel(0, 2, self)
-        self.item_model.setHorizontalHeaderLabels(["Name", "Product"])
+        self.item_model = QStandardItemModel(0, len(COLUMNS), self)
+        self.item_model.setHorizontalHeaderLabels(list(COLUMNS))
         self.item_model.itemChanged.connect(self._on_item_changed)
         self.proxy = _FilterProxy(self)
         self.proxy.setSourceModel(self.item_model)
@@ -124,8 +143,11 @@ class AssemblyTreePanel(QWidget):
         self.tree.selectionModel().selectionChanged.connect(self._on_selection_changed)
         header = self.tree.header()
         header.setStretchLastSection(False)
+        for column in (COL_PROJECT, COL_CATEGORY, COL_ID):
+            header.setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(COL_NAME, QHeaderView.ResizeMode.Stretch)
-        header.setSectionResizeMode(COL_PRODUCT, QHeaderView.ResizeMode.ResizeToContents)
+        self.tree.setIndentation(INDENTATION)
+        self.setMinimumWidth(MIN_WIDTH)
         self.tree.setAlternatingRowColors(True)
 
         self.expand_button.clicked.connect(self.tree.expandAll)
@@ -144,6 +166,8 @@ class AssemblyTreePanel(QWidget):
         self.open_part_action.setShortcutContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
         self.open_part_action.triggered.connect(self.activate_current_part)
         self.tree.addAction(self.open_part_action)
+        self.details_action = QAction("Part Details…", self)
+        self.details_action.triggered.connect(self._request_details)
         self.hide_action.triggered.connect(lambda: self._request_visibility(False))
         self.show_action.triggered.connect(lambda: self._request_visibility(True))
         self.isolate_action.triggered.connect(self._request_isolate)
@@ -182,29 +206,27 @@ class AssemblyTreePanel(QWidget):
         finally:
             self._updating = False
         self.tree.expandAll()
-        self.tree.resizeColumnToContents(COL_NAME)
         self.setEnabled(model is not None)
 
     def _add_node(self, node: AssemblyNode, parent: QStandardItem) -> None:
         assert self._model is not None
         is_leaf = node.node_id in self._model.shapes
-        name_item = QStandardItem(node.instance_name or node.name)
-        name_item.setIcon(self._part_icon if is_leaf else self._asm_icon)
-        name_item.setCheckable(True)
-        name_item.setCheckState(Qt.CheckState.Checked)
-        name_item.setEditable(False)
-        name_item.setData(node.node_id, NODE_ID_ROLE)
-        name_item.setData(is_leaf, IS_LEAF_ROLE)
-        tip = f"{node.instance_name}\nProduct: {node.name}\nId: {node.node_id}"
-        name_item.setToolTip(tip)
-        product_item = QStandardItem(node.name)
-        product_item.setEditable(False)
-        product_item.setToolTip(tip)
-        product_item.setData(node.node_id, NODE_ID_ROLE)
-        parent.appendRow([name_item, product_item])
-        self._items[node.node_id] = name_item
+        texts = row_texts(node.name)
+        row = [QStandardItem(text) for text in texts]
+        for item in row:
+            item.setEditable(False)
+            item.setToolTip(node.name)
+            item.setData(node.node_id, NODE_ID_ROLE)
+        first = row[COL_TREE]
+        first.setIcon(self._part_icon if is_leaf else self._asm_icon)
+        first.setCheckable(True)
+        first.setCheckState(Qt.CheckState.Checked)
+        first.setData(is_leaf, IS_LEAF_ROLE)
+        first.setData(f"{node.name}\n{' '.join(texts)}", SEARCH_ROLE)
+        parent.appendRow(row)
+        self._items[node.node_id] = first
         for child in node.children:
-            self._add_node(child, name_item)
+            self._add_node(child, first)
 
     # ---------------------------------------------------------------- queries
     def node_ids(self) -> list[str]:
@@ -212,7 +234,7 @@ class AssemblyTreePanel(QWidget):
         return list(self._items)
 
     def item_for(self, node_id: str) -> QStandardItem | None:
-        """The name-column item of ``node_id``."""
+        """The first item of the row of ``node_id`` (checkbox, icon, roles)."""
         return self._items.get(node_id)
 
     def index_for(self, node_id: str) -> QModelIndex:
@@ -230,7 +252,7 @@ class AssemblyTreePanel(QWidget):
         """node_ids of the selected rows (assemblies included), in tree order."""
         rows = {
             self.proxy.mapToSource(index).data(NODE_ID_ROLE)
-            for index in self.tree.selectionModel().selectedRows(COL_NAME)
+            for index in self.tree.selectionModel().selectedRows(COL_TREE)
         }
         return [i for i in self._items if i in rows]
 
@@ -288,7 +310,7 @@ class AssemblyTreePanel(QWidget):
             return ""
         index = self.tree.currentIndex()
         if index.isValid():
-            node_id = self.proxy.mapToSource(index).siblingAtColumn(COL_NAME).data(NODE_ID_ROLE)
+            node_id = self.proxy.mapToSource(index).siblingAtColumn(COL_TREE).data(NODE_ID_ROLE)
             if node_id and node_id in self._model.shapes:
                 return str(node_id)
         leaves = self.current_leaf_ids()
@@ -313,7 +335,7 @@ class AssemblyTreePanel(QWidget):
 
     def _on_double_clicked(self, index: QModelIndex) -> None:
         source = self.proxy.mapToSource(index)
-        node_id = source.siblingAtColumn(COL_NAME).data(NODE_ID_ROLE)
+        node_id = source.siblingAtColumn(COL_TREE).data(NODE_ID_ROLE)
         if node_id and self._model is not None and node_id in self._model.shapes:
             self.part_activated.emit(str(node_id))
 
@@ -358,7 +380,7 @@ class AssemblyTreePanel(QWidget):
         return any_visible, any_hidden
 
     def _on_item_changed(self, item: QStandardItem) -> None:
-        if self._updating or item.column() != COL_NAME:
+        if self._updating or item.column() != COL_TREE:
             return
         node_id = item.data(NODE_ID_ROLE)
         if not node_id:
@@ -376,7 +398,7 @@ class AssemblyTreePanel(QWidget):
 
     # --------------------------------------------------------------- filter
     def set_filter(self, text: str) -> None:
-        """Show rows whose name or product contains ``text`` (case-insensitive) and their ancestors."""
+        """Show rows whose part name contains ``text`` (case-insensitive) and their ancestors."""
         if self.search_edit.text() != text:
             self.search_edit.blockSignals(True)
             self.search_edit.setText(text)
@@ -390,8 +412,10 @@ class AssemblyTreePanel(QWidget):
         for action in (self.hide_action, self.show_action, self.isolate_action, self.zoom_action):
             action.setEnabled(has_selection)
         self.open_part_action.setEnabled(bool(self.current_part_id()))
+        self.details_action.setEnabled(len(self.selected_node_ids()) == 1)
         menu = QMenu(self)
         menu.addAction(self.open_part_action)
+        menu.addAction(self.details_action)
         menu.addSeparator()
         menu.addAction(self.hide_action)
         menu.addAction(self.show_action)
@@ -403,6 +427,11 @@ class AssemblyTreePanel(QWidget):
         menu.addAction(self.expand_all_action)
         menu.addAction(self.collapse_all_action)
         menu.exec(self.tree.viewport().mapToGlobal(pos))
+
+    def _request_details(self) -> None:
+        rows = self.selected_node_ids()
+        if len(rows) == 1:
+            self.details_requested.emit(rows[0])
 
     def _request_visibility(self, visible: bool) -> None:
         leaves = self.current_leaf_ids()

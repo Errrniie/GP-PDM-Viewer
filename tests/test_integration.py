@@ -100,7 +100,7 @@ def test_missing_root_shows_hint(qtbot, tmp_path, exes, launches, config_file):
 def test_part_activated_links_to_part_file(qtbot, window, fixtures_dir):
     _load(qtbot, window, fixtures_dir / "asm_demo.step")
     window.viewport.select(["0/2"])
-    assert window.status_label.text() == "Selected: GB4-PRT-0002-2 (GB4-PRT-0002) → parts\\GB4-PRT-0002.step"
+    assert window.status_label.text() == "Selected: GB4-PRT-0002 → parts\\GB4-PRT-0002.step"
     with qtbot.waitSignal(window.model_loaded, timeout=30000) as blocker:
         window.tree_panel.part_activated.emit("0/2")
     assert window.file_browser.current_entry().id == "parts/GB4-PRT-0002.step"

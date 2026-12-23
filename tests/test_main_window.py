@@ -102,7 +102,7 @@ def test_tree_selection_updates_viewport_and_status(qtbot, tmp_path, fixtures_di
     sm.select(tree.index_for("0/2"), sm.SelectionFlag.ClearAndSelect | sm.SelectionFlag.Rows)
     assert window.viewport.selected() == ["0/2"]
     # The default repository (tests/fixtures) resolves the part to its own STEP file (R2).
-    assert window.status_label.text() == "Selected: GB4-PRT-0002-2 (GB4-PRT-0002) → parts\\GB4-PRT-0002.step"
+    assert window.status_label.text() == "Selected: GB4-PRT-0002 → parts\\GB4-PRT-0002.step"
     sm.select(tree.index_for("0"), sm.SelectionFlag.ClearAndSelect | sm.SelectionFlag.Rows)
     assert window.viewport.selected() == ["0/0", "0/1", "0/2", "0/3/0"]
     assert window.status_label.text() == "4 parts selected"

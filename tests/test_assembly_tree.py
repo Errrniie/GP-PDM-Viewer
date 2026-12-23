@@ -8,7 +8,8 @@ import pytest
 from PySide6.QtCore import Qt
 
 from pdm_viewer.model import load_step
-from pdm_viewer.ui.assembly_tree import AssemblyTreePanel, leaf_ids_for, leaf_ids_under
+from pdm_viewer.model.assembly import AssemblyNode
+from pdm_viewer.ui.assembly_tree import AssemblyTreePanel, leaf_ids_for, leaf_ids_under, row_texts
 
 
 FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
@@ -40,11 +41,46 @@ def test_leaf_helpers(asm_model):
 def test_rows_and_names(panel, asm_model):
     assert panel.node_ids() == ["0", "0/0", "0/1", "0/2", "0/3", "0/3/0"]
     assert panel.isEnabled()
-    assert panel.item_for("0/2").text() == "GB4-PRT-0002-2"
-    assert panel.item_for("0/3/0").text() == "GB4-PRT-0003-1"
-    product = panel.item_for("0/2").parent().child(panel.item_for("0/2").row(), 1)
-    assert product.text() == "GB4-PRT-0002"
-    assert "GB4-PRT-0002" in panel.item_for("0/2").toolTip()
+    headers = [panel.item_model.horizontalHeaderItem(c).text() for c in range(panel.item_model.columnCount())]
+    assert headers == ["Project", "Category", "ID", "Name"]
+    first = panel.item_for("0/2")
+    row = [first.parent().child(first.row(), c).text() for c in range(4)]
+    assert row == ["GB4", "PRT", "0002", ""]
+    assert first.toolTip() == "GB4-PRT-0002"
+
+
+def test_row_texts():
+    assert row_texts("GB4-MEC-0011_MidAssembly-Main-Support") == ("GB4", "MEC", "0011", "MidAssembly Main Support")
+    assert row_texts("GB4-PUR-0004_mg996R") == ("GB4", "PUR", "0004", "mg996R")
+    assert row_texts("GB4-MEC-0001_Demo-block@v2") == ("GB4", "MEC", "0001", "Demo block  \u00b7 0002")
+    screw = "socket head cap screw_iso_ISO 4762 M5 x 20 - 20N"  # bought part: no part key
+    assert row_texts(screw) == ("", "", "", screw)
+
+
+def test_occurrence_names_are_never_shown(qtbot):
+    """SolidWorks numbers the occurrences NAUO1, NAUO2, ...: noise for the user."""
+    part = AssemblyNode("GB4-MEC-0005_Bottom-Plate", "NAUO1", "0/0", shape_ref=object())
+    root = AssemblyNode("GB4-ASM-0001_V4-Assembly", "GB4-ASM-0001_V4-Assembly", "0", [part], is_assembly=True)
+
+    class Model:
+        shapes = {"0/0": object()}
+
+        def __init__(self) -> None:
+            self.root = root
+
+        def node(self, node_id):
+            return next((n for n in root.iter_nodes() if n.node_id == node_id), None)
+
+    p = AssemblyTreePanel()
+    qtbot.addWidget(p)
+    p.set_model(Model())
+    first = p.item_for("0/0")
+    cells = [first.parent().child(first.row(), c) for c in range(4)]
+    assert [c.text() for c in cells] == ["GB4", "MEC", "0005", "Bottom Plate"]
+    assert not any("NAUO" in c.text() + c.toolTip() for c in cells)
+    for text in ("GB4-MEC-0005", "bottom plate", "Bottom-Plate"):  # as shown and as in the file name
+        p.set_filter(text)
+        assert p.visible_node_ids() == ["0", "0/0"], text
 
 
 def test_set_model_none_clears(panel):

@@ -1,4 +1,7 @@
-"""Vault browser panel: project / subassembly tree, part list with thumbnails, version list.
+"""Vault browser panel: project / subassembly tree and part list with thumbnails.
+
+Versions are not listed here: "Part Details…" in a part's right-click menu shows them
+(:mod:`pdm_viewer.ui.part_details`).
 
 Takes the Files panel's place in the right dock when the files come from the vault server.
 The panel never touches the network on the GUI thread: every repository call that can do
@@ -13,22 +16,21 @@ window's Edit / Print target logic works unchanged.
 
 from __future__ import annotations
 
-import dataclasses
 import logging
 from collections.abc import Callable
-from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 import shiboken6
-from PySide6.QtCore import QEvent, QModelIndex, QObject, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QIcon, QKeyEvent, QPainter, QPen, QPixmap, QStandardItem, QStandardItemModel
+from PySide6.QtCore import QEvent, QModelIndex, QObject, QPoint, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QAction, QColor, QIcon, QKeyEvent, QPainter, QPen, QPixmap, QStandardItem, QStandardItemModel
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QFrame,
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QMenu,
     QPushButton,
     QSplitter,
     QToolButton,
@@ -37,16 +39,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from pdm_viewer.link.addin import history_version
 from pdm_viewer.model.entry import FileEntry
 from pdm_viewer.repository.vault_api import (
     NotConnected,
     NotRegistered,
     ServerError,
     Unreachable,
-    VersionInfo,
     format_version,
-    parse_timestamp,
 )
 from pdm_viewer.ui import theme
 
@@ -54,15 +53,12 @@ log = logging.getLogger(__name__)
 
 ENTRY_ROLE = Qt.ItemDataRole.UserRole
 """Item data role holding the item's FileEntry (folders in the tree, parts in the list)."""
-VERSION_ROLE = Qt.ItemDataRole.UserRole + 1
-"""Item data role holding a ``VersionInfo`` (version rows)."""
 
 TRUNCATED_TEXT = (
     "This project has 50 or more parts; the server lists only the first 50, so this list may be incomplete."
 )
 PART_COLUMNS = ("Name", "Version", "Lock")
 COL_NAME, COL_VERSION, COL_LOCK = range(3)
-VERSION_COLUMNS = ("Version", "Date", "Author", "Comment")
 ICON_HEIGHTS = 3  # icon edge = this many text lines high (DPI friendly: no fixed pixel size)
 ROW_PADDING = 6  # row height = icon edge + this
 
@@ -79,14 +75,6 @@ def error_text(exc: object) -> str:
     return str(getattr(exc, "message", None) or exc or type(exc).__name__)
 
 
-def local_time_text(created_at: str) -> str:
-    """``2026-12-04T23:00:34`` (UTC) -> local ``2026-12-05 00:00``; the raw text if it cannot be parsed."""
-    try:
-        return parse_timestamp(created_at).astimezone().strftime("%Y-%m-%d %H:%M")
-    except (ValueError, OverflowError, OSError):
-        return created_at
-
-
 def version_text(entry: FileEntry) -> str:
     info = entry.vault
     if info is None:
@@ -94,12 +82,6 @@ def version_text(entry: FileEntry) -> str:
     if not info.details_loaded:
         return "…"
     return format_version(info.latest_version) if info.latest_version is not None else "no version"
-
-
-def version_row_text(number: int, latest: int | None) -> str:
-    """``0003`` for a version row; the newest one is marked: ``0003 (latest)``."""
-    text = format_version(number)
-    return f"{text} (latest)" if latest is not None and number == latest else text
 
 
 def lock_text(entry: FileEntry) -> str:
@@ -120,12 +102,12 @@ def part_tooltip(entry: FileEntry) -> str:
 
 class VaultBrowserPanel(QWidget):
     """Signals:
-    file_activated(FileEntry): a part (latest version) or a version row was double-clicked / Enter.
+    file_activated(FileEntry): a part (latest version) was double-clicked / Enter.
     file_selected(FileEntry | None): the current part changed (None for nothing).
     file_clicked(FileEntry): a part row was clicked, even if it was already current.
     retry_requested(): the user pressed Retry (the owner re-runs the connection check).
-    pick_open_requested(part_number, version): "Open in SolidWorks" in pick mode (``version`` is the
-        selected version row's number, or None for the latest).
+    pick_open_requested(part_number, version): "Open in SolidWorks" in pick mode (``version`` is None: the latest).
+    details_requested(FileEntry): "Part Details…" in a part's right-click menu.
     pick_cancelled(): "Cancel" in pick mode.
     """
 
@@ -135,6 +117,7 @@ class VaultBrowserPanel(QWidget):
     retry_requested = Signal()
     pick_open_requested = Signal(str, object)
     pick_cancelled = Signal()
+    details_requested = Signal(object)
 
     def __init__(self, run_in_background: Runner, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -144,14 +127,12 @@ class VaultBrowserPanel(QWidget):
         self._epoch = 0
         self._folder_id = ""
         self._list_token = 0
-        self._version_token = 0
         self._select_pn_after_load = ""
         self._details_pending: set[str] = set()
         self._details_failed: set[str] = set()
         self._thumb_requested: set[str] = set()
         self._thumb_failed: set[str] = set()
         self._thumb_paths: dict[str, Path] = {}
-        self._versions: list[VersionInfo] = []
         self._visible_scheduled = False
         self._list_ready = False  # the parts list of ``_folder_id`` is filled
         self._tree_ready = False
@@ -244,6 +225,10 @@ class VaultBrowserPanel(QWidget):
         self.parts_view.doubleClicked.connect(self._on_part_double_clicked)
         self.parts_view.verticalScrollBar().valueChanged.connect(self._schedule_visible)
         self.parts_view.installEventFilter(self)
+        self.parts_view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.parts_view.customContextMenuRequested.connect(self._show_context_menu)
+        self.details_action = QAction("Part Details…", self)
+        self.details_action.triggered.connect(self._request_details_window)
         self.truncated_label = QLabel(TRUNCATED_TEXT)
         self.truncated_label.setObjectName("vault_truncated")
         self.truncated_label.setWordWrap(True)
@@ -254,27 +239,11 @@ class VaultBrowserPanel(QWidget):
         parts_layout.addWidget(self.parts_view, 1)
         parts_layout.addWidget(self.truncated_label)
 
-        # versions
-        self.versions_model = QStandardItemModel(self)
-        self.versions_model.setHorizontalHeaderLabels(list(VERSION_COLUMNS))
-        self.versions_view = QTreeView()
-        self.versions_view.setObjectName("vault_versions")
-        self.versions_view.setModel(self.versions_model)
-        self.versions_view.setRootIsDecorated(False)
-        self.versions_view.setUniformRowHeights(True)
-        self.versions_view.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.versions_view.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.versions_view.header().setStretchLastSection(True)
-        self.versions_view.doubleClicked.connect(self._on_version_double_clicked)
-        self.versions_view.installEventFilter(self)
-
         self.splitter = QSplitter(Qt.Orientation.Vertical)
         self.splitter.addWidget(self.tree)
         self.splitter.addWidget(parts_box)
-        self.splitter.addWidget(self.versions_view)
         self.splitter.setStretchFactor(0, 1)
         self.splitter.setStretchFactor(1, 3)
-        self.splitter.setStretchFactor(2, 2)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(4, 4, 4, 4)
@@ -413,13 +382,6 @@ class VaultBrowserPanel(QWidget):
             self.select_folder(folder_id)  # loads the list; its done-callback selects the row
         return True
 
-    def selected_version(self) -> int | None:
-        """Number of the selected version row, or None when no version row is selected."""
-        index = self.versions_view.currentIndex()
-        item = self.versions_model.item(index.row(), 0) if index.isValid() else None
-        info = item.data(VERSION_ROLE) if item is not None else None
-        return info.number if isinstance(info, VersionInfo) else None
-
     def is_pick_mode(self) -> bool:
         return self._pick_mode
 
@@ -451,11 +413,7 @@ class VaultBrowserPanel(QWidget):
     def _on_pick_open(self) -> None:
         entry = self.current_entry()
         if entry is not None and entry.vault is not None:
-            version = self.selected_version()
-            latest = entry.vault.latest_version
-            if latest is None and self._versions:
-                latest = max(v.number for v in self._versions)
-            self.pick_open_requested.emit(entry.vault.part_number, history_version(version, latest, entry.id))
+            self.pick_open_requested.emit(entry.vault.part_number, None)
 
     def part_rows(self) -> list[FileEntry]:
         """The entries currently listed, in row order."""
@@ -482,10 +440,8 @@ class VaultBrowserPanel(QWidget):
         self._details_failed.clear()
         self._thumb_requested.clear()
         self._thumb_failed.clear()
-        self._versions = []
         self.tree_model.clear()
         self.parts_model.removeRows(0, self.parts_model.rowCount())
-        self.versions_model.removeRows(0, self.versions_model.rowCount())
         self.truncated_label.hide()
         self.clear_error()
 
@@ -602,8 +558,6 @@ class VaultBrowserPanel(QWidget):
 
     def _fill_parts(self, items: list[FileEntry]) -> None:
         self.parts_model.removeRows(0, self.parts_model.rowCount())
-        self.versions_model.removeRows(0, self.versions_model.rowCount())
-        self._versions = []
         for entry in items:
             self.parts_model.appendRow([QStandardItem() for _ in PART_COLUMNS])
             self._set_row(self.parts_model.rowCount() - 1, entry)
@@ -760,11 +714,10 @@ class VaultBrowserPanel(QWidget):
             if entry is not None and entry.vault is not None and entry.vault.step_sha256 == sha:
                 self.parts_model.item(row, 0).setToolTip(f"{part_tooltip(entry)}\nNo preview: {message}")
 
-    # ---- part selection / versions
+    # ---- part selection
     def _on_part_changed(self, current: QModelIndex, _previous: QModelIndex) -> None:
         entry = self._entry_at_row(current.row()) if current.isValid() else None
         self.file_selected.emit(entry)
-        self._load_versions(entry)
         self._update_pick_button()
 
     def _on_part_clicked(self, index: QModelIndex) -> None:
@@ -777,63 +730,17 @@ class VaultBrowserPanel(QWidget):
         if entry is not None:
             self.file_activated.emit(entry)
 
-    def _load_versions(self, entry: FileEntry | None) -> None:
-        self._version_token += 1
-        token = self._version_token
-        self.versions_model.removeRows(0, self.versions_model.rowCount())
-        self._versions = []
-        repo = self._repo
-        if entry is None or entry.vault is None or repo is None:
-            return
-        pn = entry.vault.part_number
+    def _show_context_menu(self, pos: QPoint) -> None:
+        if not self.parts_view.indexAt(pos).isValid():
+            return  # the right-click itself has made the row current
+        menu = QMenu(self)
+        menu.addAction(self.details_action)
+        menu.exec(self.parts_view.viewport().mapToGlobal(pos))
 
-        def work() -> list[VersionInfo]:
-            return repo.versions(pn)
-
-        def done(versions: list[VersionInfo]) -> None:
-            if token != self._version_token:
-                return
-            self._versions = list(versions)
-            latest = max((v.number for v in versions), default=None)
-            for info in versions:
-                row = [
-                    QStandardItem(version_row_text(info.number, latest)),
-                    QStandardItem(local_time_text(info.created_at)),
-                    QStandardItem(info.author),
-                    QStandardItem(info.comment),
-                ]
-                for item in row:
-                    item.setEditable(False)
-                row[0].setData(info, VERSION_ROLE)
-                if not info.step_sha256:
-                    row[0].setToolTip("No STEP for this version")
-                self.versions_model.appendRow(row)
-            for col in range(3):
-                self.versions_view.resizeColumnToContents(col)
-
-        self._run_bg(work, self._guarded(self._epoch, done))
-
-    def version_entry(self, part: FileEntry, info: VersionInfo) -> FileEntry:
-        """The ``pn@v`` entry for a version row, built from data already loaded (no network)."""
-        vault = part.vault
-        assert vault is not None
-        latest = vault.latest_version
-        if latest is None and self._versions:
-            latest = max(v.number for v in self._versions)
-        new_vault = dataclasses.replace(
-            vault, version=info.number, step_sha256=info.step_sha256, latest_version=latest
-        )
-        return dataclasses.replace(part, id=f"{vault.part_number}@{info.number}", vault=new_vault, path=None)
-
-    def _activate_version_row(self, row: int) -> None:
-        part = self.current_entry()
-        item = self.versions_model.item(row, 0) if row >= 0 else None
-        info = item.data(VERSION_ROLE) if item is not None else None
-        if part is not None and isinstance(info, VersionInfo):
-            self.file_activated.emit(self.version_entry(part, info))
-
-    def _on_version_double_clicked(self, index: QModelIndex) -> None:
-        self._activate_version_row(index.row())
+    def _request_details_window(self) -> None:
+        entry = self.current_entry()
+        if entry is not None:
+            self.details_requested.emit(entry)
 
     # ---- events
     def eventFilter(self, obj: QObject, event: QEvent) -> bool:  # noqa: N802 (Qt API)
@@ -845,9 +752,6 @@ class VaultBrowserPanel(QWidget):
                     if entry is not None:
                         self.file_activated.emit(entry)
                         return True
-                elif obj is self.versions_view:
-                    self._activate_version_row(self.versions_view.currentIndex().row())
-                    return True
         return super().eventFilter(obj, event)
 
     def showEvent(self, event) -> None:  # noqa: N802

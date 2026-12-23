@@ -38,6 +38,7 @@ from pdm_viewer.repository.vault_api import (
     DEFAULT_CATEGORIES,
     format_version,
     part_number_from_name,
+    split_part_name,
     vault_label,
 )
 from pdm_viewer.ui import theme
@@ -48,6 +49,7 @@ from pdm_viewer.ui.hints import show_bambu_single_instance_hint
 from pdm_viewer.ui.load_dialog import LoadDialog
 from pdm_viewer.ui.load_worker import LoadWorker
 from pdm_viewer.ui.panel_toggles import LEFT, RIGHT, PanelToggles
+from pdm_viewer.ui.part_details import PartDetailsDialog
 from pdm_viewer.ui.section_panel import SectionPanel
 from pdm_viewer.ui.settings_dialog import SettingsDialog
 from pdm_viewer.ui.thumbnail_service import ThumbnailService
@@ -66,7 +68,7 @@ MAX_RECENT = 10
 DEFAULT_SIZE = QSize(1400, 860)
 ORG_NAME = "PDMViewer"
 STATE_VERSION = 3  # bump when the dock layout changes; older saved states are ignored
-TREE_DOCK_WIDTH = 290
+TREE_DOCK_WIDTH = 340
 RIGHT_DOCK_WIDTH = 300
 PART_FILE_SUFFIXES = (".step", ".stp", ".sldprt", ".sldasm", ".slddrw")
 """Suffixes stripped from a local file name before looking for a part number in it."""
@@ -97,6 +99,7 @@ class MainWindow(QMainWindow):
     model_loaded = Signal(object)  # LoadedModel, after it is displayed
     load_failed = Signal(str)
     _link_progress = Signal(int, int)  # (edit token, seconds left); emitted from the link worker thread
+    _batch_progress = Signal(int, str)  # (edit token, status text); emitted from the link worker thread
 
     def __init__(
         self,
@@ -306,6 +309,7 @@ class MainWindow(QMainWindow):
         tree.zoom_requested.connect(vp.zoom_to)
         tree.part_activated.connect(self.open_part)
         tree.nodes_clicked.connect(self._on_part_clicked)
+        tree.details_requested.connect(self._on_node_details)
         # Viewport -> tree / status bar.
         vp.selection_changed.connect(self._on_selection_changed)
         vp.part_clicked.connect(lambda node_id: self._on_part_clicked([node_id] if node_id else []))
@@ -326,7 +330,9 @@ class MainWindow(QMainWindow):
         self.vault_browser.retry_requested.connect(self._on_vault_retry)
         self.vault_browser.pick_open_requested.connect(self._on_pick_open)
         self.vault_browser.pick_cancelled.connect(self.exit_pick_mode)
+        self.vault_browser.details_requested.connect(self.show_part_details)
         self._link_progress.connect(self._on_link_progress)
+        self._batch_progress.connect(self._on_batch_progress)
 
     def _build_menus(self) -> None:
         bar = self.menuBar()
@@ -527,7 +533,7 @@ class MainWindow(QMainWindow):
 
     def _on_selection_changed(self, ids: list[str]) -> None:
         self.tree_panel.select_nodes(ids)
-        if len(ids) == 1:
+        if ids:
             self._target_source = "part"
         self.status_label.setText(self.selection_text(ids))
         if len(ids) == 1:
@@ -569,7 +575,8 @@ class MainWindow(QMainWindow):
         if len(ids) == 1:
             node = model.node(ids[0])
             if node is not None:
-                text = f"Selected: {node.instance_name} ({node.name})"
+                parts = split_part_name(node.name)
+                text = f"Selected: {vault_label(parts.key, parts.title) if parts is not None else node.name}"
                 entry = self.resolve_node(ids[0])
                 if entry is not None:
                     text += f" → {self.context.relative_display(entry)}"
@@ -645,7 +652,7 @@ class MainWindow(QMainWindow):
     def _on_part_clicked(self, ids: list[str]) -> None:
         """A click on a part (tree row or 3D view), even a re-click on the current selection,
         makes the model selection the Edit / Print target again."""
-        if len(ids) == 1:
+        if ids:
             self._target_source = "part"
             self._update_target_actions()
 
@@ -669,8 +676,63 @@ class MainWindow(QMainWindow):
             return self.context.entry_for_path(self.current_path)
         return None
 
+    def multi_targets(self) -> tuple[list[FileEntry], list[str]] | None:
+        """``(files, names without a file)`` when several parts of the model are the Edit / Print target.
+
+        None when they are not: fewer than two parts selected, or a file was selected in Files / Vault
+        after them. The tree rows count, so a selected subassembly row means the subassembly's own
+        file (its parts when it has none). Each file is listed once, however often it is used.
+        """
+        model = self.current_model
+        selected = self.viewport.selected() if model is not None else []
+        if len(selected) < 2:
+            return None
+        if self._target_source != "part" and self.browser.current_entry() is not None:
+            return None
+        rows = self.tree_panel.selected_node_ids()
+        if set(self.tree_panel.current_leaf_ids()) != set(selected):
+            rows = selected  # the tree's filter hides some of the selected parts
+        entries: dict[str, FileEntry] = {}
+        missing: list[str] = []
+
+        def add(node) -> None:
+            entry = self._entry_for_node(node.node_id)
+            if entry is not None:
+                entries.setdefault(entry.id, entry)
+            elif node.children:
+                for child in node.children:
+                    add(child)
+            elif node.name not in missing:
+                missing.append(node.name)
+
+        chosen = set(rows)
+        for node_id in rows:
+            pieces = node_id.split("/")
+            if any("/".join(pieces[:n]) in chosen for n in range(1, len(pieces))):
+                continue  # inside an assembly that is selected itself
+            node = model.node(node_id)
+            if node is not None:
+                add(node)
+        return list(entries.values()), missing
+
+    def _entry_for_node(self, node_id: str) -> FileEntry | None:
+        """The file of any tree node; the root is the file open in the viewer."""
+        if self.current_model is not None and node_id == self.current_model.root.node_id:
+            if self.current_vault_entry is not None:
+                return self.current_vault_entry
+            if self.current_path is not None:
+                return self.context.entry_for_path(self.current_path)
+        return self.resolve_node(node_id)
+
     def _update_target_actions(self) -> None:
-        target = self.action_target()
+        many = self.multi_targets()
+        if many is not None and (len(many[0]) != 1 or many[1]):
+            for act, verb in ((self.edit_action, "Edit in SolidWorks"), (self.print_action, "Print in Bambu Studio")):
+                act.setEnabled(True)
+                shortcut = act.shortcut().toString(QKeySequence.SequenceFormat.NativeText)
+                act.setToolTip(f"{verb}: {plural(len(many[0]), 'selected file')} ({shortcut})")
+            return
+        target = many[0][0] if many is not None else self.action_target()
         for act, verb in ((self.edit_action, "Edit in SolidWorks"), (self.print_action, "Print in Bambu Studio")):
             act.setEnabled(target is not None)
             shortcut = act.shortcut().toString(QKeySequence.SequenceFormat.NativeText)
@@ -684,7 +746,19 @@ class MainWindow(QMainWindow):
         self._launch("print")
 
     def _launch(self, kind: str) -> None:
-        entry = self.action_target()
+        many = self.multi_targets()
+        if many is not None and (len(many[0]) != 1 or many[1]):
+            entries, missing = many
+            if not entries:
+                self._report_batch(kind, 0, [], missing)
+            elif kind == "edit":
+                self._edit_many(entries, missing)
+            else:
+                self._print_many(entries, missing)
+            return
+        self._launch_entry(kind, many[0][0] if many is not None else self.action_target())
+
+    def _launch_entry(self, kind: str, entry: FileEntry | None, *, from_pick: bool = False) -> None:
         verb = "edit" if kind == "edit" else "print"
         if entry is None:
             self.status_label.setText(f"Nothing to {verb}: select a file in Files or a part in the model")
@@ -692,10 +766,9 @@ class MainWindow(QMainWindow):
         if kind == "edit":
             # A vault part (a vault entry, or a local file whose name is a part number) is opened
             # by the add-in from the vault; its STEP is never imported into SolidWorks.
-            known = getattr(self.context.repository, "known_categories", None)
-            part = self.vault_part_of(entry, known() if known is not None else DEFAULT_CATEGORIES)
+            part = self.vault_part_of(entry, self._categories())
             if part is not None:
-                self.edit_via_addin(*part)
+                self.edit_via_addin(*part, from_pick=from_pick)
                 return
         elif entry.vault is not None:
             self._print_vault(entry)
@@ -718,6 +791,180 @@ class MainWindow(QMainWindow):
             self._launch_failed(verb, entry.name, exc)
             return
         self._send_to_printer(entry)
+
+    def _categories(self) -> tuple[str, ...]:
+        known = getattr(self.context.repository, "known_categories", None)
+        return known() if known is not None else DEFAULT_CATEGORIES
+
+    # -------------------------------------------------- edit / print several parts
+    def _edit_many(self, entries: list[FileEntry], missing: list[str]) -> None:
+        """Open every entry in SolidWorks, one after the other, on a worker thread.
+
+        Vault parts go through the add-in (never as an imported STEP), like a single Edit; the
+        other files are loaded into the same SolidWorks.
+        """
+        if self._link_busy:
+            self.status_label.setText("Already waiting for SolidWorks…")
+            return
+        parts: list[tuple[str, int | None]] = []
+        files: list[FileEntry] = []
+        for entry in entries:
+            part = self.vault_part_of(entry, self._categories())
+            if part is None:
+                files.append(entry)
+            elif part not in parts:
+                parts.append(part)
+        self._link_busy = True
+        self._link_token += 1
+        token, total = self._link_token, len(parts) + len(files)
+        context, cancelled = self.context, self._link_cancel.is_set
+        self.status_label.setText(f"Opening {plural(total, 'file')} in SolidWorks…")
+
+        def report(index: int, name: str) -> None:
+            try:
+                self._batch_progress.emit(token, f"Opening {name} in SolidWorks… ({index + 1} of {total})")
+            except RuntimeError:  # the window was deleted meanwhile
+                pass
+
+        def work() -> tuple[int, list[tuple[str, str]]]:
+            opened = 0
+            failed: list[tuple[str, str]] = []
+            if parts:
+                result = context.open_many_via_addin(
+                    parts, on_part=report, cancelled=cancelled,
+                    on_progress=lambda seconds: self._emit_link_progress(token, seconds),
+                )
+                opened += len(result.opened)
+                failed += result.failed
+            if files:
+                outcome = context.open_many_in_editor(
+                    files, on_file=lambda i, entry: report(len(parts) + i, entry.name), cancelled=cancelled
+                )
+                for entry, _result, error in outcome:
+                    if error is None:
+                        opened += 1
+                    else:
+                        failed.append((entry.name, str(error) or type(error).__name__))
+            return opened, failed
+
+        def done(result, error) -> None:
+            if token != self._link_token or self._closing or not shiboken6.isValid(self):
+                return
+            self._link_busy = False
+            if isinstance(error, AddinWaitCancelled):
+                return
+            if isinstance(error, EditorNotConfigured):
+                self._not_configured(str(error))
+                return
+            if error is not None:
+                self._launch_failed("edit", plural(total, "file"), error)
+                return
+            self._report_batch("edit", *result, missing)
+
+        context.run_in_background(work, done)
+
+    @Slot(int, str)
+    def _on_batch_progress(self, token: int, text: str) -> None:
+        if token == self._link_token and self._link_busy and not self._closing:
+            self.status_label.setText(text)
+
+    def _print_many(self, entries: list[FileEntry], missing: list[str]) -> None:
+        """Send every entry to Bambu Studio in one go; vault parts are downloaded first (background)."""
+        if all(entry.vault is None for entry in entries):
+            self._send_many_to_printer(entries, [], missing)
+            return
+        repo = self.context.repository
+        if not getattr(repo, "is_remote", False):
+            self._launch_failed("print", plural(len(entries), "file"), "not connected to the vault")
+            return
+        self.status_label.setText(f"Downloading {plural(len(entries), 'file')} for Bambu Studio…")
+
+        def work() -> tuple[list[FileEntry], list[tuple[str, str]]]:
+            ready: list[FileEntry] = []
+            failed: list[tuple[str, str]] = []
+            for entry in entries:
+                try:
+                    path = repo.fetch(entry.id) if entry.vault is not None else entry.path
+                    ready.append(dataclasses.replace(entry, path=Path(path)))
+                except Exception as exc:  # noqa: BLE001 - one part without a STEP must not stop the others
+                    failed.append((entry.name, str(getattr(exc, "message", None) or exc)))
+            return ready, failed
+
+        def done(result, error) -> None:
+            if self._closing or not shiboken6.isValid(self):
+                return
+            if error is not None:
+                self._launch_failed("print", plural(len(entries), "file"), error)
+                return
+            self._send_many_to_printer(*result, missing)
+
+        self.context.run_in_background(work, done)
+
+    def _send_many_to_printer(
+        self, entries: list[FileEntry], failed: list[tuple[str, str]], missing: list[str]
+    ) -> None:
+        result = None
+        if entries:
+            try:
+                printer = self.context.printer()
+                send_many = getattr(printer, "send_many", None)
+                if send_many is not None:
+                    result = send_many(entries)
+                else:
+                    for entry in entries:
+                        result = printer.send(entry)
+            except PrinterNotConfigured as exc:
+                self._not_configured(str(exc))
+                return
+            except Exception as exc:  # noqa: BLE001 - show any (synchronous) launcher failure to the user
+                self._launch_failed("print", plural(len(entries), "file"), exc)
+                return
+        self._report_batch("print", len(entries), failed, missing)
+        if getattr(result, "show_single_instance_hint", False) and self.show_error_dialogs:
+            show_bambu_single_instance_hint(self, self.context)
+
+    def _report_batch(self, kind: str, opened: int, failed: list[tuple[str, str]], missing: list[str]) -> None:
+        """Status text of a multi-part Edit / Print, plus one box that names every part left out."""
+        app = "SolidWorks" if kind == "edit" else "Bambu Studio"
+        text = f"Opened {plural(opened, 'file')} in {app}"
+        left_out = len(failed) + len(missing)
+        if not left_out:
+            self.status_label.setText(text)
+            return
+        self.status_label.setText(f"{text}; {left_out} not opened")
+        lines = [f"{name}: {why}" for name, why in failed]
+        where = "the vault" if self.context.is_server else "the repository folder"
+        lines += [f"{name}: no file with this name in {where}" for name in missing]
+        self._show_info(f"{left_out} not opened", f"{text}. Not opened:\n\n" + "\n".join(lines))
+
+    # ------------------------------------------------------------- part details
+    def _on_node_details(self, node_id: str) -> None:
+        entry = self._entry_for_node(node_id)
+        if entry is not None:
+            self.show_part_details(entry)
+            return
+        node = self.current_model.node(node_id) if self.current_model is not None else None
+        message = f"No file found for {node.name if node is not None else node_id}"
+        self.status_label.setText(message)
+        self._show_info("Part Details", message)
+
+    def show_part_details(self, entry: FileEntry) -> PartDetailsDialog:
+        """The details window of a part (non-modal): name, lock, versions."""
+        repo = self.context.repository if getattr(self.context.repository, "is_remote", False) else None
+        dialog = PartDetailsDialog(entry, repo, self.context.run_in_background, self)
+
+        def open_in_viewer(chosen: FileEntry) -> None:
+            dialog.close()
+            self.open_entry(chosen)
+
+        def edit(chosen: FileEntry) -> None:
+            dialog.close()
+            self._launch_entry("edit", chosen, from_pick=self._pick_active)
+
+        dialog.open_requested.connect(open_in_viewer)
+        dialog.edit_requested.connect(edit)
+        dialog.show()
+        return dialog
 
     @staticmethod
     def vault_part_of(entry: FileEntry, categories: tuple[str, ...] = DEFAULT_CATEGORIES,

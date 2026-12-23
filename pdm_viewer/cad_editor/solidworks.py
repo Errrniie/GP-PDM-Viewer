@@ -19,6 +19,7 @@ from __future__ import annotations
 import logging
 import subprocess
 import threading
+import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future, InvalidStateError
 from pathlib import Path
@@ -34,6 +35,10 @@ SLDWORKS_PROCESS = "SLDWORKS.exe"
 SLDWORKS_PROGID = "SldWorks.Application"
 DEFAULT_COM_TIMEOUT = 15.0
 """Seconds to wait for SolidWorks to answer before reporting a clear error."""
+BATCH_COM_TIMEOUT = 120.0
+"""The same for each file of :meth:`SolidWorksEditor.open_many`: the next file must wait for the import."""
+START_TIMEOUT = 300.0
+"""Seconds :meth:`SolidWorksEditor.open_many` waits for a SolidWorks it started before the second file."""
 
 # HRESULTs as pywin32 reports them (signed 32-bit).
 MK_E_UNAVAILABLE = -2147221021  # 0x800401E3: nothing registered in the Running Object Table
@@ -331,6 +336,76 @@ class SolidWorksEditor:
             self.com_guard.release()
             _settle(future, error=SolidWorksError(f"Could not start the SolidWorks request: {exc}"))
         return future
+
+    def open_many(
+        self,
+        entries: Sequence[FileEntry],
+        *,
+        on_file: Callable[[int, FileEntry], None] | None = None,
+        cancelled: Callable[[], bool] | None = None,
+        start_timeout: float = START_TIMEOUT,
+        poll_interval: float = 1.0,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> list[tuple[FileEntry, EditResult | None, BaseException | None]]:
+        """Open several files one after the other in ONE SolidWorks (BLOCKS: worker thread only).
+
+        The first file goes the usual way (:meth:`open`). When that started SolidWorks, the others
+        wait until it answers over COM and are loaded into it, whatever ``reuse_running`` says: a
+        SolidWorks per file is never wanted. ``on_file(index, entry)`` runs before each file.
+        Returns ``(entry, result, error)`` per file, in order; after a timeout the rest is not tried.
+        :class:`EditorNotConfigured` is raised (nothing was started). ``cancelled()`` ends it early.
+        """
+        is_cancelled = cancelled or (lambda: False)
+        self.timeout = max(self.timeout, BATCH_COM_TIMEOUT)
+        outcome: list[tuple[FileEntry, EditResult | None, BaseException | None]] = []
+        started = False
+        for index, entry in enumerate(entries):
+            if is_cancelled():
+                break
+            if on_file is not None:
+                on_file(index, entry)
+            try:
+                if started:
+                    self._wait_until_ready(is_cancelled, start_timeout, poll_interval, sleep)
+                    self.reuse_running = True
+                    started = False
+                result = self.open(entry)
+                started = not result.reused
+                outcome.append((entry, result, None))
+            except EditorNotConfigured:
+                raise
+            except SolidWorksTimeout as exc:
+                outcome.extend((other, None, exc) for other in entries[index:])
+                break
+            except Exception as exc:  # noqa: BLE001 - reported per file
+                outcome.append((entry, None, exc))
+        return outcome
+
+    def _wait_until_ready(
+        self, cancelled: Callable[[], bool], timeout: float, poll: float, sleep: Callable[[float], None]
+    ) -> None:
+        """Wait for the SolidWorks just started to finish starting (it registers itself for COM late)."""
+        deadline = time.monotonic() + timeout
+        connector = self._com_connector or default_com_connector
+        uninitialize = _com_initialize()
+        try:
+            while not cancelled():
+                sw = None
+                try:
+                    sw = connector()
+                    if sw is not None and bool(getattr(sw, "StartupProcessCompleted", True)):
+                        return
+                except Exception as exc:  # noqa: BLE001 - not there yet, or busy starting
+                    log.debug("SolidWorks not ready yet: %s", exc)
+                finally:
+                    sw = None  # drop the COM reference before CoUninitialize
+                if time.monotonic() >= deadline:
+                    raise SolidWorksTimeout(f"SolidWorks did not finish starting within {timeout:g} s.")
+                sleep(poll)
+            raise SolidWorksError("cancelled")
+        finally:
+            if uninitialize is not None:
+                uninitialize()
 
     # -------------------------------------------------------------- internals
     def _checked_path(self, entry: FileEntry) -> str:

@@ -6,7 +6,8 @@ from pdm_viewer.link import protocol
 from pdm_viewer.link.addin import AddinLink
 from pdm_viewer.model.entry import FileEntry, VaultInfo
 from pdm_viewer.repository.vault_api import WhereUsed, format_version
-from pdm_viewer.ui.vault_browser import lock_text, version_row_text, version_text
+from pdm_viewer.ui.part_details import version_row_text
+from pdm_viewer.ui.vault_browser import lock_text, version_text
 
 KEY = "GB4-MEC-0001"
 
