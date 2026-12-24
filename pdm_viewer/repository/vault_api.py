@@ -15,6 +15,7 @@ import os
 import re
 import shutil
 import threading
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -24,6 +25,7 @@ from typing import Any, Callable, Collection, Protocol
 from urllib.parse import quote, urlencode
 
 from pdm_viewer.model.entry import FileEntry, VaultInfo
+from pdm_viewer.net import HTTPSHandler, connection_problem
 
 log = logging.getLogger(__name__)
 
@@ -179,8 +181,14 @@ class ServerError(VaultError):
 
 
 class Unreachable(VaultError):
-    def __init__(self) -> None:
-        super().__init__("Server unreachable")
+    """No usable answer; ``reason`` says why and is part of ``message``."""
+
+    SUMMARY = "Server unreachable"
+
+    def __init__(self, reason: str = "", *, timed_out: bool = False) -> None:
+        super().__init__(f"{self.SUMMARY}: {reason}" if reason else self.SUMMARY)
+        self.reason = reason
+        self.timed_out = timed_out
 
 
 class NoPreview(VaultError):
@@ -230,20 +238,38 @@ class HttpTransport:
     def __init__(self, base_url: str) -> None:
         self._base = base_url.rstrip("/")
         # No system proxy: the server is on the tailnet or on localhost.
-        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), HTTPSHandler())
 
     @property
     def base_url(self) -> str:
         return self._base
 
     def _open(self, path: str, params: dict[str, str] | None, timeout: float):
+        """One GET, tried a second time when it timed out.
+
+        While the app starts, loading the 3D libraries can stop every other thread for seconds. On a slow PC
+        that alone used up the time limit, with a server that had answered at once.
+        """
+        try:
+            return self._open_once(path, params, timeout)
+        except Unreachable as exc:
+            if not exc.timed_out:
+                raise
+        log.info("GET %s: trying again", path)
+        return self._open_once(path, params, timeout)
+
+    def _open_once(self, path: str, params: dict[str, str] | None, timeout: float):
         url = self._base + path
         if params:
             url += "?" + urlencode(params)
         request = urllib.request.Request(url, method="GET", headers={"Accept": "application/json"})
+        started = time.monotonic()
         try:
-            return self._opener.open(request, timeout=timeout)
+            response = self._opener.open(request, timeout=timeout)
+            log.info("GET %s -> %s in %.0f ms", path, response.status, (time.monotonic() - started) * 1000)
+            return response
         except urllib.error.HTTPError as exc:
+            log.info("GET %s -> %d", url, exc.code)
             try:
                 body = exc.read()
             except OSError:
@@ -253,8 +279,9 @@ class HttpTransport:
             raise self._status_error(exc.code, path, body) from None
         except (urllib.error.URLError, TimeoutError, ConnectionError,
                 http.client.HTTPException, OSError) as exc:
-            log.info("GET %s failed: %r", url, exc)
-            raise Unreachable() from None
+            log.warning("GET %s failed after %.0f ms: %r", url, (time.monotonic() - started) * 1000, exc)
+            timed_out = isinstance(getattr(exc, "reason", exc), TimeoutError)
+            raise Unreachable(connection_problem(exc), timed_out=timed_out) from None
 
     @staticmethod
     def _status_error(status: int, path: str, body: bytes) -> VaultError:
@@ -272,8 +299,8 @@ class HttpTransport:
         response = self._open(path, params, timeout)
         try:
             raw = response.read()
-        except (TimeoutError, ConnectionError, http.client.HTTPException, OSError):
-            raise Unreachable() from None
+        except (TimeoutError, ConnectionError, http.client.HTTPException, OSError) as exc:
+            raise Unreachable(connection_problem(exc)) from None
         finally:
             response.close()
         try:
@@ -296,7 +323,7 @@ class HttpTransport:
                     out.write(chunk)
         except (TimeoutError, ConnectionError, http.client.HTTPException) as exc:
             log.info("Download %s failed: %r", path, exc)
-            raise Unreachable() from None
+            raise Unreachable(connection_problem(exc)) from None
         return digest.hexdigest()
 
 
@@ -490,13 +517,25 @@ class ApiRepository:
                 raise NotFoundOnServer(subject) from None
             raise
 
-    def health(self) -> bool:
+    def check_health(self) -> None:
+        """Raise the :class:`VaultError` that says why the server cannot be used; no identity needed."""
         try:
             data = self._transport.get_json("/health", None, LIST_TIMEOUT)
+        except (NotFoundOnServer, ServerError) as exc:
+            if exc.status is not None and exc.status >= 500:
+                raise
+            data = None  # another web server, http:// to an https port, or a page that is not JSON
+        if not (isinstance(data, dict) and data.get("ok")):
+            raise Unreachable("the address answered, but not as a vault server. "
+                              "Check that it starts with the right http:// or https:// and has the port")
+
+    def health(self) -> bool:
+        try:
+            self.check_health()
         except VaultError as exc:
             log.info("Health check failed: %s", exc.message)
             return False
-        return bool(isinstance(data, dict) and data.get("ok"))
+        return True
 
     def me(self) -> Me:
         data = self._get("/me")

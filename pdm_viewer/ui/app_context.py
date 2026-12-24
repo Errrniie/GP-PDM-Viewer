@@ -35,6 +35,7 @@ from pdm_viewer.link.agent import AgentError, AgentLink, AgentState
 from pdm_viewer.model.entry import FileEntry
 from pdm_viewer.printing import BambuStudioPrinter, PrintService
 from pdm_viewer.repository import ApiRepository, LocalFolderRepository
+from pdm_viewer.net import diagnose
 from pdm_viewer.repository.vault_api import Unreachable, VaultError, vault_label
 
 log = logging.getLogger(__name__)
@@ -79,10 +80,17 @@ class ConnectionState:
     error: str = ""
 
     @property
+    def short_text(self) -> str:
+        """:attr:`text` for the status bar: ``Server unreachable`` without the reason."""
+        if not self.connected and self.error.startswith(Unreachable.SUMMARY):
+            return Unreachable.SUMMARY
+        return self.text
+
+    @property
     def text(self) -> str:
         """``Vault: Dev User · engineer`` (``· admin`` for admins) or the error text."""
         if not self.connected:
-            return self.error or "Server unreachable"
+            return self.error or Unreachable.SUMMARY
         who = self.name or self.login or "connected"
         parts = [f"Vault: {who}"]
         if self.role:
@@ -95,8 +103,7 @@ class ConnectionState:
 def probe_connection(repo: Any) -> ConnectionState:
     """Health + me against ``repo`` (network: call from a worker thread). Never raises."""
     try:
-        if not repo.health():
-            return ConnectionState(False, error=Unreachable().message)
+        repo.check_health()
         me = repo.me()
     except VaultError as exc:
         return ConnectionState(False, error=exc.message)
@@ -104,6 +111,21 @@ def probe_connection(repo: Any) -> ConnectionState:
         log.exception("Connection check failed")
         return ConnectionState(False, error=str(exc) or type(exc).__name__)
     return ConnectionState(True, name=me.name, login=me.login, role=me.role, is_admin=me.is_admin)
+
+
+def log_connection(url: str, state: ConnectionState) -> None:
+    """The result of a check in the log; when nothing usable answered, also each step of the connection."""
+    if state.connected:
+        log.info("Connection: connected to %s as %s", url, state.role or "no role")
+        return
+    log.warning("Connection: %s: %s", url, state.text)
+    if state.error.startswith(Unreachable.SUMMARY) and log.isEnabledFor(logging.INFO):
+
+        def work() -> None:
+            for line in diagnose(url):
+                log.info("Diagnosis: %s", line)
+
+        threading.Thread(target=work, name="pdm-diagnose", daemon=True).start()
 
 
 def default_api_repository_factory(server_url: str, vault_dir: Path, use_proposed: bool) -> ApiRepository:
@@ -555,10 +577,14 @@ class AppContext(QObject):
         self._connection_seq += 1
         seq = self._connection_seq
 
+        url = self.server_url
+        log.info("Connection: checking %s", url)
+
         def done(result: Any, error: Any) -> None:
             if seq != self._connection_seq or repo is not self.repository:
                 return
             state = result if isinstance(result, ConnectionState) else ConnectionState(False, error=str(error))
+            log_connection(url, state)
             self.connection = state
             self.connection_changed.emit(state)
             # A job of its own: the status must not wait for it.

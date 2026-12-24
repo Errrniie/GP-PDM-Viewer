@@ -25,6 +25,8 @@ if sys.argv[1:2] == ["--check-updates"]:  # once a day, from the session agent: 
 
     raise SystemExit(check_without_viewer())
 
+from pdm_viewer import logfile
 from pdm_viewer.main import main
 
+logfile.start()
 raise SystemExit(main())

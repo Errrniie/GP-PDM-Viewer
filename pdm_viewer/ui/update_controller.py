@@ -13,11 +13,11 @@ from collections.abc import Callable
 from pathlib import Path
 
 import shiboken6
-from PySide6.QtCore import QObject, Qt, QTimer, Signal, Slot
-from PySide6.QtGui import QAction
+from PySide6.QtCore import QObject, Qt, QTimer, QUrl, Signal, Slot
+from PySide6.QtGui import QAction, QDesktopServices
 from PySide6.QtWidgets import QApplication, QMessageBox, QProgressDialog, QPushButton, QWidget
 
-from pdm_viewer import __version__
+from pdm_viewer import __version__, logfile
 from pdm_viewer.update import addin, client
 
 log = logging.getLogger(__name__)
@@ -199,6 +199,8 @@ class UpdateController(QObject):
         self.setup_action.triggered.connect(lambda: self._addin(addin.set_up))
         self.remove_action = QAction("&Remove SolidWorks Add-in…", window)
         self.remove_action.triggered.connect(lambda: self._addin(addin.remove))
+        self.log_action = QAction("Open &Log", window)
+        self.log_action.triggered.connect(self._open_log)
         self.version_action = QAction(f"Version {__version__}", window)
         self.version_action.setEnabled(False)
         self.menu = window.menuBar().addMenu("&Help")
@@ -208,6 +210,7 @@ class UpdateController(QObject):
         self.menu.addAction(self.setup_action)
         self.menu.addAction(self.remove_action)
         self.menu.addSeparator()
+        self.menu.addAction(self.log_action)
         self.menu.addAction(self.version_action)
         shipped = addin.is_shipped(client.app_dir()) and not client.unavailable_reason()
         self.setup_action.setVisible(shipped)
@@ -255,7 +258,7 @@ class UpdateController(QObject):
             if self._gone():
                 return
             if error is not None:
-                log.info("Update check: %s", error)
+                log.warning("Update check: %s", error)
                 if manual:
                     self._message(str(error), warning=True)
                 return
@@ -295,6 +298,12 @@ class UpdateController(QObject):
         return answer == QMessageBox.StandardButton.Yes
 
     # ---------------------------------------------------------------- helpers
+    def _open_log(self) -> None:
+        """Help > Open Log: the file to send when something does not work."""
+        path = logfile.log_path()
+        if not path.is_file() or not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))):
+            self._message(f"The log could not be opened:\n{path}", warning=True)
+
     def _gone(self) -> bool:
         return not shiboken6.isValid(self) or self.window._closing
 

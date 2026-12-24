@@ -202,6 +202,7 @@ def test_error_messages():
     assert ServerError(500).message == "Server error 500"
     assert ServerError(418).message == "Server error 418"
     assert Unreachable().message == "Server unreachable"
+    assert Unreachable("no answer").message == "Server unreachable: no answer"
     assert NoPreview(PN, 3).message == f"No preview: version 0003 of {PN} has no STEP"
     assert str(NotConnected()) == "Not connected through Tailscale"
     assert issubclass(Unreachable, VaultError) and issubclass(VaultError, OSError)

@@ -128,6 +128,10 @@ hiddenimports += ["pythoncom", "pywintypes", "win32com", "win32com.client", "win
 # NOT in EXCLUDES; only QtNetworkAuth is. Listed explicitly so the Qt6Network DLL is always collected.
 hiddenimports += ["PySide6.QtNetwork"]
 
+# pdm_viewer.net falls back to Python's own certificate check when truststore is missing, so a build without
+# it would still start. Listed explicitly so it is always collected.
+hiddenimports += ["truststore"]
+
 EXCLUDES = [
     # VTK Python wrappers: not used (only the VTK DLLs that TKIVtk links are needed).
     "vtk", "vtkmodules",

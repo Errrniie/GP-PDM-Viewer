@@ -198,4 +198,4 @@ def test_unreachable_on_a_closed_port(tmp_path):
     assert repo.health() is False
     with pytest.raises(Unreachable) as info:
         repo.me()
-    assert info.value.message == "Server unreachable"
+    assert info.value.message.startswith("Server unreachable: ") and info.value.reason

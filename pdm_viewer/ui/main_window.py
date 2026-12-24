@@ -1281,16 +1281,17 @@ class MainWindow(QMainWindow):
     def _on_connection_changed(self, state: ConnectionState) -> None:
         if self._closing or not self._vault_active:
             return
-        self.connection_label.setText(state.text)
+        self.connection_label.setText(state.short_text)
         self.connection_label.setStyleSheet("" if state.connected else "color: #d9534f;")
-        self.connection_label.setToolTip(self.context.server_url)
+        url = self.context.server_url
+        self.connection_label.setToolTip(url if state.connected else f"{state.text}\n{url}")
         if state.connected:
             if self.vault_browser.error_text():
                 self.vault_browser.refresh()  # it failed before the connection came back
         else:
             # A Reconnect that just failed explains why; the connection text stays in the label and the panel.
-            self.status_label.setText(self._agent_error or state.error)
-            self.vault_browser.show_error(state.error)
+            self.status_label.setText(self._agent_error or state.short_text)
+            self.vault_browser.show_error(state.text)
         self._agent_error = ""
         self._refresh_agent_widgets()
 

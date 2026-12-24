@@ -26,6 +26,7 @@ from urllib.parse import urljoin, urlsplit
 
 import pdm_viewer
 from pdm_viewer.config import APP_DIR_NAME, is_frozen
+from pdm_viewer.net import HTTPSHandler
 from pdm_viewer.update import APP_EXE, MANIFEST_FORMAT, MANIFEST_NAME
 from pdm_viewer.update.apply import addin_files_in_use, processes_under, viewer_processes
 
@@ -119,7 +120,7 @@ class _SafeRedirects(urllib.request.HTTPRedirectHandler):
 
 def _open(url: str, headers: dict[str, str] | None = None):
     request = urllib.request.Request(_check_url(url), headers={"User-Agent": "PDMViewer", **(headers or {})})
-    return urllib.request.build_opener(_SafeRedirects).open(request, timeout=TIMEOUT_S)
+    return urllib.request.build_opener(_SafeRedirects, HTTPSHandler()).open(request, timeout=TIMEOUT_S)
 
 
 def is_safe_path(path: str) -> bool:

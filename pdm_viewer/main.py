@@ -309,4 +309,7 @@ def _start_link(window, args: argparse.Namespace) -> None:
 
 
 if __name__ == "__main__":
+    from pdm_viewer import logfile
+
+    logfile.start()
     raise SystemExit(main())

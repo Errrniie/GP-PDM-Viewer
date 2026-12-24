@@ -186,6 +186,7 @@ def test_not_connected_through_tailscale_is_shown_without_blocking(qtbot, tmp_pa
 def test_unreachable_server_is_shown_without_blocking(qtbot, tmp_path):
     win, _, _ = _window(qtbot, tmp_path, closed_port_url(), "down")
     assert win.isEnabled()
-    qtbot.waitUntil(lambda: win.vault_browser.error_text() == "Server unreachable", timeout=15000)
+    qtbot.waitUntil(lambda: "Server unreachable: " in win.vault_browser.error_text(), timeout=15000)
     qtbot.waitUntil(lambda: win.connection_label.text() == "Server unreachable", timeout=15000)
+    assert "Server unreachable: " in win.connection_label.toolTip()  # the bar is short, the reason is here
     _close(win)

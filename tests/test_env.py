@@ -44,7 +44,9 @@ def test_pyside6_imports():
 def test_package_version():
     import pdm_viewer
 
-    assert pdm_viewer.__version__ == "0.1.0"
+    from pdm_viewer.update.client import parse_version
+
+    assert parse_version(pdm_viewer.__version__) >= (0, 4, 0)
 
 
 def test_interfaces_importable():

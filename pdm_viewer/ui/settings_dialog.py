@@ -8,6 +8,7 @@ the caller reads ``settings()`` after an accepted dialog and calls
 from __future__ import annotations
 
 import dataclasses
+import logging
 import tempfile
 import threading
 from collections.abc import Callable
@@ -32,7 +33,7 @@ from PySide6.QtWidgets import (
 from pdm_viewer import config
 from pdm_viewer.config import Settings
 from pdm_viewer.repository import ApiRepository
-from pdm_viewer.ui.app_context import ConnectionState, probe_connection
+from pdm_viewer.ui.app_context import ConnectionState, log_connection, probe_connection
 
 THEMES: tuple[str, ...] = ("dark", "light")
 VIEWPORT_BACKEND_LABELS: tuple[tuple[str, str], ...] = (
@@ -50,11 +51,16 @@ _HINT_STYLE = "color: #d9534f;"
 ConnectionTester = Callable[[str, bool], ConnectionState]
 """``(server_url, use_proposed)`` -> the connection state (runs on a worker thread)."""
 
+log = logging.getLogger(__name__)
+
 
 def default_connection_tester(url: str, use_proposed: bool) -> ConnectionState:
     """Health + me against ``url`` with a throw-away repository (nothing is cached or written)."""
     scratch = Path(tempfile.gettempdir()) / "pdm-viewer-test"
-    return probe_connection(ApiRepository(url, scratch, use_proposed=use_proposed))
+    log.info("Settings: testing %s", url)
+    state = probe_connection(ApiRepository(url, scratch, use_proposed=use_proposed))
+    log_connection(url, state)
+    return state
 
 
 class _ExeField(QWidget):
